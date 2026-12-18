@@ -1,6 +1,9 @@
 import { openDB, getAllEntries, putEntries, removeUrls, clearAll } from './db.js';
 import { fullBuild, incrementalSync } from './sync.js';
 import { toEntry } from './entry.js';
+import { SETTINGS_CLEAR_URL, EXTENSIONS_URL } from './env.js';
+import { clearSiteData, findTabsForHosts, reloadTabs, PRESERVED_DATA_TYPES } from './site-data.js';
+import { registrableDomain } from './domains.js';
 
 const ROW_HEIGHT = { header: 56, entry: 48, footer: 24 };
 const TOP_PADDING = 8;
@@ -36,6 +39,9 @@ const els = {
   allCount: $('allCount'),
   domainFilter: $('domainFilter'),
   domainList: $('domainList'),
+  domainSelBar: $('domainSelBar'),
+  domainSelectAll: $('domainSelectAll'),
+  domainDeleteSel: $('domainDeleteSel'),
   sideFoot: $('sideFoot'),
   clearData: $('clearData'),
   sort: $('sort'),
@@ -61,8 +67,12 @@ const els = {
   confirm: $('confirm'),
   confirmTitle: $('confirmTitle'),
   confirmText: $('confirmText'),
+  confirmNote: $('confirmNote'),
   confirmOk: $('confirmOk'),
   confirmCancel: $('confirmCancel'),
+  siteDataRow: $('siteDataRow'),
+  siteDataCheck: $('siteDataCheck'),
+  siteDataRootNote: $('siteDataRootNote'),
   toast: $('toast'),
 };
 const tabButtons = [...document.querySelectorAll('.tab')];
@@ -81,6 +91,7 @@ const state = {
   rangeStart: null,
   rangeEnd: null,
   selection: new Set(),
+  siteSelection: new Set(), // 左侧网站列表里勾选的 hostname（批量删除用）
   lastCheckedUrl: null,
   menuUrl: null,
   dirty: false,
@@ -546,6 +557,7 @@ function renderSidebar() {
   // 内容没有变化时保留已有 DOM：频繁重建会在点击瞬间把按钮换掉，造成“点了没反应”。
   if (footprint === sidebarSignature) {
     els.sideFoot.textContent = `${state.siteGroups.length} 个网站 · ${state.entries.size} 条记录`;
+    syncSidebarSelectionDom();
     return;
   }
   sidebarSignature = footprint;
@@ -553,13 +565,23 @@ function renderSidebar() {
   const fragment = document.createDocumentFragment();
 
   for (const group of groups.slice(0, SIDEBAR_LIMIT)) {
-    const button = document.createElement('button');
-    button.type = 'button';
+    const row = document.createElement('div');
     const active = state.filterHost === group.hostname;
-    button.className = `nav-item domain-item${active ? ' active' : ''}`;
-    button.dataset.host = group.hostname;
-    button.title = `${group.hostname}（${group.count} 条记录）`;
-    if (active) button.setAttribute('aria-current', 'page');
+    row.className = `nav-item domain-item${active ? ' active' : ''}`;
+    row.dataset.host = group.hostname;
+    row.title = `${group.hostname}（${group.count} 条记录）`;
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    if (active) row.setAttribute('aria-current', 'page');
+
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.className = 'nav-check';
+    check.dataset.host = group.hostname;
+    check.checked = state.siteSelection.has(group.hostname);
+    check.title = `选择 ${group.hostname}`;
+    check.setAttribute('aria-label', `选择 ${group.hostname}`);
+    row.appendChild(check);
 
     const label = document.createElement('span');
     label.className = 'nav-label';
@@ -569,8 +591,8 @@ function renderSidebar() {
     count.className = 'nav-count';
     count.textContent = String(group.count);
 
-    button.append(faviconEl(group.hostname, `https://${group.hostname}/`), label, count);
-    fragment.appendChild(button);
+    row.append(faviconEl(group.hostname, `https://${group.hostname}/`), label, count);
+    fragment.appendChild(row);
   }
 
   if (groups.length > SIDEBAR_LIMIT) {
@@ -587,6 +609,27 @@ function renderSidebar() {
 
   els.domainList.replaceChildren(fragment);
   els.sideFoot.textContent = `${state.siteGroups.length} 个网站 · ${state.entries.size} 条记录`;
+  syncSidebarSelectionDom();
+}
+
+/** 把侧栏勾选状态同步到 DOM：单项复选框、全选（含半选）、删除按钮文案。 */
+function syncSidebarSelectionDom() {
+  if (!els.domainList || !els.domainSelectAll || !els.domainDeleteSel || !els.domainSelBar) return;
+  const boxes = [...els.domainList.querySelectorAll('input.nav-check')];
+  let checkedCount = 0;
+  for (const box of boxes) {
+    const on = state.siteSelection.has(box.dataset.host);
+    box.checked = on;
+    if (on) checkedCount++;
+  }
+  els.domainSelBar.hidden = boxes.length === 0;
+  els.domainSelectAll.checked = boxes.length > 0 && checkedCount === boxes.length;
+  els.domainSelectAll.indeterminate = checkedCount > 0 && checkedCount < boxes.length;
+
+  const total = state.siteSelection.size;
+  els.domainDeleteSel.disabled = total === 0;
+  els.domainDeleteSel.textContent = total ? `删除所选（${total}）` : '删除所选';
+  els.domainDeleteSel.title = total ? `删除已选的 ${total} 个网站的全部历史记录` : '先勾选左侧的网站';
 }
 
 function updateEmptyState() {
@@ -642,6 +685,9 @@ function refreshAll() {
   }
   for (const url of [...state.selection]) {
     if (!state.entries.has(url)) state.selection.delete(url);
+  }
+  for (const host of [...state.siteSelection]) {
+    if (!state.siteGroups.some((g) => g.key === host)) state.siteSelection.delete(host);
   }
   computeRows();
   renderSidebar();
@@ -836,7 +882,7 @@ async function init() {
     console.error('[an-history] 页面缺少元素：', missing.join(', '));
     const notice = document.createElement('p');
     notice.style.cssText = 'margin:48px auto;max-width:520px;text-align:center;font:14px/1.6 system-ui,sans-serif;';
-    notice.textContent = '页面文件与脚本版本不一致，请在 chrome://extensions 中重新加载 an-history，然后刷新本页。';
+    notice.textContent = `页面文件与脚本版本不一致，请在 ${EXTENSIONS_URL} 中重新加载 an-history，然后刷新本页。`;
     document.body.replaceChildren(notice);
     return;
   }
@@ -912,7 +958,7 @@ function startRealtime() {
 
 /* ---------------- 删除 ---------------- */
 
-async function performDelete(urls) {
+async function performDelete(urls, { clearSiteData: alsoClearSiteData = false, hosts = [] } = {}) {
   const unique = [...new Set(urls)].filter((url) => state.entries.has(url));
   if (!unique.length || state.deleting) return;
 
@@ -966,10 +1012,50 @@ async function performDelete(urls) {
     if (entry) state.entries.set(url, entry);
   }
 
+  // 清理站点数据：Cookie/缓存/存储。失败不影响历史删除结果，单独汇报。
+  let siteData = null;
+  if (alsoClearSiteData && hosts.length) {
+    setSyncBadge('正在清除网站数据…');
+    try {
+      siteData = await clearSiteData(hosts, {
+        onProgress: (n, total) => setSyncBadge(`正在清除网站数据 ${n}/${total}`),
+      });
+      // Cookie 已失效但页面内存里还是登录态，刷新才能看出效果
+      const tabs = await findTabsForHosts(hosts);
+      const reloaded = await reloadTabs(tabs);
+      siteData.reloaded = reloaded;
+    } catch (err) {
+      console.warn('[an-history] clear site data failed', err);
+      siteData = { ok: [], failed: [{ origin: '*', error: err?.message || String(err) }], unsupported: false };
+    }
+  }
+
   state.deleting = false;
   setSyncBadge('');
   refreshAll();
-  toast(result.fail ? `已删除 ${result.ok} 条，${result.fail} 条删除失败` : `已删除 ${result.ok} 条记录`);
+
+  toast(buildDeleteMessage(result, siteData, hosts));
+}
+
+/** 汇总删除结果，把历史删除与站点数据清理分开说清楚。 */
+function buildDeleteMessage(result, siteData, hosts) {
+  const parts = [];
+  parts.push(result.fail ? `已删除 ${result.ok} 条，${result.fail} 条失败` : `已删除 ${result.ok} 条记录`);
+
+  if (siteData) {
+    if (siteData.unsupported) {
+      parts.push('当前浏览器不支持清除站点数据');
+    } else {
+      const cleared = [];
+      if (siteData.cookies && siteData.cookies.removed) cleared.push(`${siteData.cookies.removed} 个 Cookie`);
+      if (siteData.ok.length) cleared.push(`${siteData.ok.length} 个来源的缓存与本地存储`);
+      if (cleared.length) parts.push(`已清除 ${cleared.join('、')}`);
+      if (siteData.cookies && siteData.cookies.failed.length) parts.push(`${siteData.cookies.failed.length} 个 Cookie 删除失败`);
+      if (siteData.failed.length) parts.push(`${siteData.failed.length} 项缓存清除失败`);
+      if (siteData.reloaded) parts.push(`已刷新 ${siteData.reloaded} 个标签页`);
+    }
+  }
+  return parts.join('；');
 }
 
 function visitTotal(urls) {
@@ -981,12 +1067,41 @@ function visitTotal(urls) {
   return visits;
 }
 
-function askConfirm({ title, text, okText = '删除', onOk }) {
+/** 站点数据清理的 host 集合：本域 + 根域（可注册域 eTLD+1，如 www.doubao.com -> doubao.com）。 */
+function siteDataHosts(hosts) {
+  const out = new Set(hosts);
+  for (const h of hosts) {
+    const root = registrableDomain(h);
+    if (root) out.add(root);
+  }
+  return [...out];
+}
+
+function askConfirm({ title, text, okText = '删除', onOk, note, hosts, allowSiteData }) {
   closeMenu();
   els.confirmTitle.textContent = title;
   els.confirmText.textContent = text;
   els.confirmOk.textContent = okText;
   els.confirmOk.disabled = false;
+  els.confirmNote.textContent =
+    note || '删除后无法恢复，这些网址也不会再作为历史记录出现在地址栏建议中。';
+
+  // 站点数据勾选：只有按主机删除时才提供；默认不勾选，由用户自己决定
+  const canClear = Boolean(allowSiteData && hosts && hosts.length);
+  els.siteDataRow.hidden = !canClear;
+  els.siteDataCheck.checked = false;
+  if (canClear) {
+    const hint = els.siteDataRow.querySelector('.dialog-check-hint');
+    if (hint) {
+      hint.textContent = `会退出该网站的登录状态；${PRESERVED_DATA_TYPES.join('、')}不受影响。`;
+    }
+    const roots = [...new Set(hosts.map((h) => registrableDomain(h)).filter(Boolean))];
+    els.siteDataRootNote.hidden = !roots.length;
+    els.siteDataRootNote.textContent = roots.length
+      ? `根域 ${roots.slice(0, 3).join('、')}${roots.length > 3 ? ' 等' : ''} 也会一并清理（Cookie、缓存与本地存储）`
+      : '';
+  }
+
   pendingConfirm = onOk;
   els.confirm.showModal();
   els.confirmCancel.focus();
@@ -1002,15 +1117,27 @@ function askDeleteUrls(urls) {
     askConfirm({
       title: '从历史记录中移除？',
       text: `将移除“${entry.title || prettyUrl(entry.url)}”的全部 ${visits} 次访问记录。`,
-      onOk: () => performDelete(list),
+      hosts: [entry.hostname],
+      allowSiteData: true,
+      onOk: () => performDelete(list, {
+        clearSiteData: !els.siteDataRow.hidden && els.siteDataCheck.checked,
+        hosts: siteDataHosts([entry.hostname]),
+      }),
     });
     return;
   }
 
+  const uniqueHosts = [...new Set(list.map((url) => state.entries.get(url).hostname))];
+
   askConfirm({
     title: '删除所选项？',
     text: `将删除所选的 ${list.length} 个网址，共 ${visits} 次访问记录。`,
-    onOk: () => performDelete(list),
+    hosts: uniqueHosts,
+    allowSiteData: true,
+    onOk: () => performDelete(list, {
+      clearSiteData: !els.siteDataRow.hidden && els.siteDataCheck.checked,
+      hosts: siteDataHosts(uniqueHosts),
+    }),
   });
 }
 
@@ -1021,7 +1148,31 @@ function askDeleteGroup(key) {
   askConfirm({
     title: `删除 ${group.hostname} 的全部记录？`,
     text: `该网站共有 ${group.count} 个网址、${group.visitCount} 次访问记录，将全部删除。`,
-    onOk: () => performDelete(urls),
+    hosts: [group.hostname],
+    allowSiteData: true,
+    onOk: () => performDelete(urls, {
+      clearSiteData: !els.siteDataRow.hidden && els.siteDataCheck.checked,
+      hosts: siteDataHosts([group.hostname]),
+    }),
+  });
+}
+
+/** 左侧网站列表里勾选的多个网站：删除它们的全部记录（只限各自本域）。 */
+function askDeleteSiteSelection(hosts) {
+  const set = new Set(hosts);
+  const urls = [...state.entries.values()].filter((e) => set.has(e.hostname)).map((e) => e.url);
+  if (!urls.length) return;
+  const visits = visitTotal(urls);
+  const names = hosts.length <= 3 ? hosts.join('、') : `${hosts.slice(0, 3).join('、')} 等 ${hosts.length} 个网站`;
+  askConfirm({
+    title: `删除所选 ${hosts.length} 个网站的全部记录？`,
+    text: `将删除 ${names} 下的 ${urls.length} 个网址、${visits} 次访问记录。`,
+    hosts,
+    allowSiteData: true,
+    onOk: () => performDelete(urls, {
+      clearSiteData: !els.siteDataRow.hidden && els.siteDataCheck.checked,
+      hosts: siteDataHosts(hosts),
+    }),
   });
 }
 
@@ -1067,13 +1218,35 @@ function bindEvents() {
 
   on(els.navAll, 'click', () => setFilterHost(null));
   on(els.domainList, 'click', (event) => {
-    const button = event.target.closest('.domain-item');
-    if (button) setFilterHost(button.dataset.host);
+    const box = event.target.closest('input.nav-check');
+    if (box) {
+      if (box.checked) state.siteSelection.add(box.dataset.host);
+      else state.siteSelection.delete(box.dataset.host);
+      syncSidebarSelectionDom();
+      return;
+    }
+    const item = event.target.closest('.domain-item');
+    if (item) setFilterHost(item.dataset.host);
   });
+  on(els.domainList, 'keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    if (event.target !== event.target.closest('.domain-item')) return;
+    event.preventDefault();
+    setFilterHost(event.target.dataset.host);
+  });
+  on(els.domainSelectAll, 'change', () => {
+    const boxes = [...els.domainList.querySelectorAll('input.nav-check')];
+    for (const box of boxes) {
+      if (els.domainSelectAll.checked) state.siteSelection.add(box.dataset.host);
+      else state.siteSelection.delete(box.dataset.host);
+    }
+    syncSidebarSelectionDom();
+  });
+  on(els.domainDeleteSel, 'click', () => askDeleteSiteSelection([...state.siteSelection]));
   on(els.domainFilter, 'input', renderSidebar);
 
   on(els.clearData, 'click', () => {
-    chrome.tabs.create({ url: 'chrome://settings/clearBrowserData' });
+    chrome.tabs.create({ url: SETTINGS_CLEAR_URL });
   });
 
   on(els.menuBtn, 'click', () => {

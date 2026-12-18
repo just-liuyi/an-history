@@ -1,6 +1,7 @@
 // Service Worker：维护索引增量、处理工具栏/快捷键入口、广播页面。
 import { toEntry } from './entry.js';
 import { putEntries, removeUrls, clearAll, openDB } from './db.js';
+import { isNativeHistoryUrl } from './env.js';
 
 function openHistoryPage() {
   chrome.tabs.create({ url: chrome.runtime.getURL('history.html') });
@@ -10,13 +11,14 @@ function openHistoryPage() {
  * 扩展安装/更新或浏览器启动前就已经打开的 chrome://history 标签，
  * 会一直停留在原生历史页（Chrome 不会为已打开的标签重新应用覆盖页）。
  * 这里主动刷新这些标签，让它们切换到 an-history。
+ * Edge 用 edge://history，两种前缀都要认。
  */
 async function refreshStaleHistoryTabs() {
   try {
     const tabs = await chrome.tabs.query({});
     await Promise.all(
       tabs
-        .filter((tab) => typeof tab.url === 'string' && tab.url.startsWith('chrome://history'))
+        .filter((tab) => isNativeHistoryUrl(tab.url))
         .map((tab) => chrome.tabs.reload(tab.id).catch(() => {})),
     );
   } catch (err) {

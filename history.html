@@ -59,6 +59,14 @@
         <input id="domainFilter" class="nav-filter" placeholder="筛选网站" autocomplete="off" spellcheck="false" aria-label="筛选网站">
       </div>
 
+      <div id="domainSelBar" class="domain-sel-bar" hidden>
+        <label class="domain-sel-all">
+          <input id="domainSelectAll" type="checkbox">
+          <span>全选</span>
+        </label>
+        <button id="domainDeleteSel" class="text-btn" type="button" disabled>删除所选</button>
+      </div>
+
       <div id="domainList" class="domain-list"></div>
 
       <div class="nav-footer">
@@ -123,7 +131,17 @@
   <dialog id="confirm" class="dialog">
     <h2 id="confirmTitle" class="dialog-title">删除历史记录？</h2>
     <p id="confirmText" class="dialog-body"></p>
-    <p class="dialog-note">删除后无法恢复，这些网址也不会再作为历史记录出现在地址栏建议中。</p>
+
+    <label id="siteDataRow" class="dialog-check" hidden>
+      <input id="siteDataCheck" type="checkbox">
+      <span class="dialog-check-text">
+        <span class="dialog-check-title">同时清除此网站的 Cookie、缓存与本地存储</span>
+        <span class="dialog-check-hint">会退出该网站的登录状态；已保存的密码、下载记录、书签不受影响。</span>
+        <span id="siteDataRootNote" class="dialog-check-root-note" hidden></span>
+      </span>
+    </label>
+
+    <p id="confirmNote" class="dialog-note">删除后无法恢复，这些网址也不会再作为历史记录出现在地址栏建议中。</p>
     <div class="dialog-actions">
       <button id="confirmCancel" class="btn" type="button">取消</button>
       <button id="confirmOk" class="btn primary" type="button">删除</button>
